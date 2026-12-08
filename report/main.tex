@@ -1,0 +1,365 @@
+\documentclass[11pt]{article}
+
+\usepackage[preprint]{acl}
+\usepackage{times}
+\usepackage{latexsym}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{microtype}
+\usepackage{inconsolata}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{xcolor}
+\usepackage{xspace}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\usepackage{tikz}
+\usepackage{stfloats}
+\usetikzlibrary{arrows.meta,positioning}
+
+\newcommand{\sys}{\textsc{AclKV}\xspace}
+
+\newenvironment{citemize}{\begin{itemize}\setlength{\itemsep}{0pt}\setlength{\parskip}{0pt}\setlength{\parsep}{0pt}}{\end{itemize}}
+\setlength{\textfloatsep}{8pt plus 2pt minus 2pt}
+\setlength{\dbltextfloatsep}{8pt plus 2pt minus 2pt}
+\setlength{\floatsep}{6pt plus 2pt minus 2pt}
+\setlength{\dblfloatsep}{6pt plus 2pt minus 2pt}
+
+\title{Access-Aware KV-Cache Sharing for Resource-Constrained RAG Serving}
+
+\author{
+  Vedang Vasant Avaghade \quad Sri Harshith Goli \quad Surya Chaitanya Buse \quad Rimpa Nandi \\
+  Group 12 - CSE 598: Data-Intensive Systems for Machine Learning \\
+  Arizona State University, Fall 2026
+}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Enterprise RAG assistants repeatedly retrieve shared documents across users, yet engines like vLLM force an all-or-nothing cache boundary: global sharing leaks private context via response timing, while per-user salting duplicates public and team documents across scarce GPU memory. We present \sys, an inference-only middleware and vLLM plugin that tracks document Access Control Lists (ACLs), inserts fixed-size HMAC barriers wherever access narrows, and places canonical hot prefixes first while anchoring top relevant documents directly before the question (Policy~B6). Across all 24 live NVIDIA A100 test conditions with \texttt{Qwen2.5-7B-Instruct} (192 runs, 76,800 requests), \sys blocks all cross-user timing probes (0/20 leaks vs.\ 20/20 globally), increases mean cache reuse from 4.0\% to 31.6\%, cuts median first-token latency by 37\% (777 to 489\,ms), and raises throughput $1.38\times$ (peaking at 49.1\% reuse, 57\% latency reduction, and $1.81\times$ throughput at 75\% sharing) without statistically significant loss in answer quality. Extended simulator studies mitigate a co-authorized colleague insider channel via $k$-anonymous prefix promotion and evaluate natural retrieval overlap, position-independent reuse, and ARC eviction.
+\end{abstract}
+
+% =====================================================================
+\section{Introduction: Problem and Motivation}
+\label{sec:intro}
+
+In a multi-user enterprise RAG assistant, employees ask questions over documents with mixed permissions: for example, Alice (in HR) and Bob (in Engineering) may both ask about a public company handbook, while Alice's prompt also includes a confidential HR record. Processing long retrieved contexts is expensive because transformer prefill computes attention activations for every prompt token. Engines like vLLM \cite{kwon2023vllm,vllm2026apc} and SGLang \cite{zheng2024sglang} speed this up via \emph{prefix caching}, reusing stored KV memory blocks whenever a new request starts with the same tokens.
+
+However, existing engines enforce a coarse trust boundary:
+\begin{citemize}
+  \item \textbf{Global sharing} lets any user reuse cached blocks. If an unauthorized employee probes a guessed confidential prefix and receives a fast warm response ($\approx 18$\,ms instead of $>120$\,ms), they learn the private document is in cache---a classic timing side-channel \cite{wu2025promptpeek,zheng2024inputsnatch}.
+  \item \textbf{Per-user isolation (\texttt{cache\_salt})} \cite{vllm2026security} assigns each user an isolated cache key. This stops leaks completely, but forces Alice and Bob to recompute and store separate copies of the exact same public handbook, exhausting tight GPU KV budgets (1--4\,GiB).
+\end{citemize}
+Additionally, vLLM security advisory GHSA-wpww-v874-ph2p \cite{vllm2026dos} showed that unbounded client-provided salt strings can stall the scheduler thread. Safe cache tags must therefore be short, fixed-size, and derived strictly by the server.
+
+\paragraph{Research Questions.} \textbf{RQ1 (Security \& Speed):} Can ACL-derived cache scopes reduce recomputation and latency compared to safe per-user isolation without leaking restricted cache state? \textbf{RQ2 (Order vs.\ Accuracy):} Can reordering retrieved evidence boost prefix reuse without hurting RAG answer quality? \textbf{RQ3 (When It Helps):} How do document sharing rates, ACL mixes, concurrency, user population size, and KV memory limits affect cache gains and colleague privacy?
+
+\paragraph{Workloads \& Engineering Hurdles.}
+Because QA benchmarks lack permissions, we built HotpotQA \cite{yang2018hotpotqa} workloads with BM25 retrieval and synthetic ACLs (varied across sharing rates, ACL mixes, seeds, and 20--100 users), plus non-injected HotpotQA and MuSiQue \cite{trivedi2022musique} suites. Deploying on ASU SOL A100 GPUs required fixing four engineering issues: (1)~switching FlashInfer's incompatible CUDA~12.1 sampler to PyTorch; (2)~resolving C++ ABI mismatches and IPv6/proxy defaults for health checks; (3)~adding VRAM cleanup hooks, \texttt{0.75} utilization, and atomic JSON checkpoints; and (4)~replacing failing tier-only sorting (B4) with canonical ordering (B5) and relevance anchoring (B6).
+
+\paragraph{Main Contributions.} (1)~We implement a lightweight vLLM plugin (\texttt{aclkv\_scoped\_hash}) supporting multiple keyed ACL boundaries inside a single prompt, plus a sentinel-token fallback for unpatched servers. (2)~We resolve the tension between prefix cache reuse and answer quality using Relevance Anchoring (Policy~B6). (3)~We verify security and efficiency on live A100 GPUs (192 runs, 76,800 requests) and multi-seed simulator sweeps (1,344 runs). (4)~We acknowledge the co-authorized colleague insider channel, mitigate it by applying the known $k$-anonymous promotion defense \cite{sweeney2002kanon,wu2025promptpeek}, and compare B6 against position-independent reuse and ARC/LFU/GDSF eviction.
+
+% =====================================================================
+\section{Background and Related Work}
+\label{sec:related}
+
+\paragraph{KV-Cache Reuse in RAG.} PagedAttention \cite{kwon2023vllm} stores KV states in 16-token blocks for prefix caching in vLLM \cite{vllm2026apc} and SGLang \cite{zheng2024sglang}. RAGCache \cite{jin2024ragcache} already orders documents by access frequency in a prefix tree, while CacheWeaver \cite{tan2026cacheweaver} lengthens shared prefixes. Alternately, position-independent caching (PIC) systems---Prompt Cache \cite{gim2024promptcache}, CacheBlend \cite{yao2025cacheblend}, EPIC \cite{hu2025epic}, and Block-Attention \cite{sun2024blockattention}---fuse modular document KV blocks without reordering prompts, at the cost of attention-kernel patches and 15--30\% recomputation. None enforce multi-group document ACLs or tail relevance anchoring, and non-prefix fusion leaves cross-tenant side channels (``SpliceLeak'') \cite{sun2026spliceleak}.
+
+\paragraph{Stopwatch Attacks and Defenses.} PromptPeek \cite{wu2025promptpeek}, InputSnatch \cite{zheng2024inputsnatch}, and Gu et al.'s ICML'25 audit \cite{gu2025audit} show response timing recovers private tokens from shared KV caches. Existing defenses carry heavy trade-offs: (i)~\emph{per-tenant isolation} (\texttt{cache\_salt}) blocks leaks but duplicates shared public/team documents; (ii)~\emph{TTFT padding} \cite{gu2025audit} delays fast hits, erasing caching speedups; (iii)~\emph{SafeKV} \cite{chu2025safekv} performs binary sensitive separation (like coarse B2) rather than multi-group ACLs; and (iv)~\emph{reactive monitors} (PrefixWall \cite{pennas2026prefixwall}, KVGov \cite{addagada2026kvgov}, CachePrune \cite{wu2026cacheprune}) use heuristics instead of deterministic boundaries. Extending vLLM RFC~\#16016 \cite{vllm2025rfc}, ACL-scoped HMAC hashing delivers deterministic multi-group isolation without TTFT padding or lost public sharing, complemented by the known $k$-anonymous promotion defense \cite{sweeney2002kanon,wu2025promptpeek} against colleague insiders.
+
+% =====================================================================
+\vspace{-9pt}
+\section{Problem Definition and Challenges}
+\label{sec:challenges}
+\vspace{-9pt}
+Each request comes from an authenticated user $u$ with group memberships $G(u)$, query $q$, and retrieved chunks $(D_1,\dots,D_m)$ tagged with ACLs (\texttt{public}, \texttt{group:}g, or \texttt{user:}u'). After dropping unauthorized documents, the system orders prefix $P_k = (\text{preamble}, D_{\pi(1)}, \dots, D_{\pi(k)})$ and tail $q$ under KV budget $M$, facing four core challenges:
+
+\textbf{C1 (Prefix Contamination):} Because causal attention makes every token depend on earlier tokens, a public document after a private one absorbs private state. Simple block tags therefore leak; we instead track the cumulative intersection $\text{ACL}(P_k)=\bigcap_{i=1}^k \text{ACL}(D_{\pi(i)})$ so scopes only narrow downstream.
+
+\textbf{C2 (Security vs.\ Reuse Conflict):} Global sharing leaks across roles, whereas per-user salts lose public/group sharing---and even same-group colleagues can probe whether a peer asked a guessed question. We inject keyed HMAC barriers at intra-prompt scope drops and apply $k$-anonymous promotion for shared evidence.
+
+\textbf{C3 (Cache Order vs.\ Answer Quality):} Prefix matching breaks at the first mismatched document, favoring shared text first, whereas putting relevant docs in the middle hurts QA (\emph{Lost-in-the-Middle} \cite{liu2024lost}). Simple tier sorting (B4) fails; Policy~B6 places canonical hot prefixes first and pins top-2 relevant docs before $q$.
+
+\textbf{C4 (Workload \& Memory Limits):} Tight KV caps (1--4\,GiB) and high user counts cause heavy block churn. We sweep sharing rates, ACL mixes, budgets, user populations, and eviction policies to map break-even points.
+
+\begin{figure*}[t]
+\centering
+\resizebox{\textwidth}{!}{%
+\begin{tikzpicture}[
+  node distance=0.30cm and 0.28cm,
+  every node/.style={font=\small},
+  ours/.style={draw=blue!65!black, fill=blue!7, rounded corners=3pt, align=center, minimum height=0.78cm, inner sep=3.5pt},
+  ext/.style={draw=black!65, fill=gray!10, rounded corners=3pt, align=center, minimum height=0.78cm, inner sep=3.5pt, dashed},
+  arr/.style={-{Stealth[length=2mm]}, thick}
+]
+\node[ext] (req) {User $u, G(u)$\\Query $q$ + BM25\\Chunks + ACLs};
+\node[ours, right=of req] (filt) {\textbf{1. Auth Filter}\\Drop unauthorized\\chunks};
+\node[ours, right=of filt] (ord) {\textbf{2. Ordering Plan}\\Canon.\ / $k$-tree\\+ Top-$k$ Anchor (B6)};
+\node[ours, right=of ord] (prop) {\textbf{3. ACL Propagator}\\$\text{ACL}(P_k)=\bigcap \text{ACL}(D_i)$\\16-tok block align};
+\node[ours, right=of prop] (salt) {\textbf{4. HMAC Barriers}\\\texttt{aclkv1:sid@off}\\($k$-anon.\ gate opt.)};
+\node[ext, right=of salt] (vllm) {\textbf{vLLM EngineCore}\\RadixCache\\(1--4\,GiB KV)};
+\node[ours, below=0.24cm of vllm, minimum width=3.1cm] (plug) {\textbf{5. \sys Plugin}\\Patch \texttt{generate\_block\_}\\\texttt{hash\_extra\_keys}};
+
+\draw[arr] (req) -- (filt);
+\draw[arr] (filt) -- (ord);
+\draw[arr] (ord) -- (prop);
+\draw[arr] (prop) -- (salt);
+\draw[arr] (salt) -- (vllm);
+\draw[arr, blue!65!black] (plug) -- (vllm);
+
+\node[above=0.06cm of prop, font=\footnotesize\bfseries, text=blue!65!black] {Group-Developed Trusted Middleware (\texttt{aclkv})};
+\node[left=0.28cm of plug, font=\footnotesize, align=right, text=black!75] {\textit{Legend:} Solid blue = Group-built components; Dashed gray = External frameworks (\texttt{vLLM}, \texttt{BM25}, \texttt{Qwen2.5}).};
+\end{tikzpicture}%
+}
+\vspace{-6pt}
+\caption{\sys architecture. Document ACLs guide both prompt construction and server-derived block-hash barriers inside vLLM.}
+\label{fig:arch}
+\vspace{-4pt}
+\end{figure*}
+
+% =====================================================================
+\section{Proposed Method: \sys System Design}
+\label{sec:method}
+
+Figure~\ref{fig:arch} outlines our system, distinguishing components developed by our group from unmodified external frameworks (\texttt{vLLM 0.29.0}, \texttt{BM25}, \texttt{Qwen2.5-7B}).
+
+\subsection{Key Technical Ideas and Algorithms}
+
+\paragraph{1. Multi-Scope Keyed HMAC Barriers (\texttt{scope.py}, \texttt{vllm\_plugin.py}).}
+As our middleware assembles a prompt, it tracks the shrinking permission set $A_k = A_{k-1} \cap \text{ACL}(D_{\pi(k)})$ starting from \texttt{public}. Whenever permissions narrow, it records a barrier $(\text{sid}_k, \text{off}_k)$ where $\text{sid}_k$ is a fixed 64-bit HMAC-SHA256 digest of the canonical ACL computed with a server secret key, and $\text{off}_k$ is the exact token position. To stop adjacent documents from sharing a single 16-token KV block, we pad each segment to a block boundary (\texttt{context.py}) and send token IDs directly to vLLM.
+
+These barriers ride inside vLLM's existing \texttt{cache\_salt} string (\texttt{aclkv1:sid@off,...}, bounded well under vLLM's 1024-byte limit to avoid GHSA-wpww-v874-ph2p). Our vLLM plugin hooks into \texttt{generate\_block\_hash\_extra\_keys} so the KV block containing $\text{off}_k$ hashes $\text{sid}_k$ alongside its tokens. Because vLLM chains every block hash through its parent hash, all later blocks automatically inherit the stricter scope, while malformed salts safely \emph{fail closed} into per-request isolation. For unpatched servers, a \texttt{--scope-mode marker} fallback inserts sentinel tokens instead.
+
+\paragraph{2. Ordering, Anchoring, and $k$-Gating (\texttt{ordering.py}).}
+Algorithm~\ref{alg:pipeline} outlines our prompt builder. Because caching stops at the first mismatch, we study four progressive ordering policies:
+\begin{citemize}
+  \item \textbf{Access-Aware (B4):} Places \texttt{public} docs first, then \texttt{group}, then \texttt{user}, keeping relevance rank within each tier.
+  \item \textbf{Reuse-Aware (B5):} Tracks online chunk popularity and arranges frequently repeated (``hot'') chunks within each access tier in a fixed \emph{canonical} order so independent requests start identically.
+  \item \textbf{Relevance Anchor (B6):} Pins the top-2 highest-ranked documents directly before the question at the \emph{end} of the prompt. Because query-specific top documents rarely match across users anyway, moving them out of the weak middle preserves front-prefix cache reuse while giving the LLM clear evidence right before answering.
+  \item \textbf{$k$-Anonymous Promotion (\texttt{v2}/\texttt{catalog}):} Applies a known $k$-anonymity privacy mitigation \cite{sweeney2002kanon,wu2025promptpeek} by keeping query tails private and promoting shared evidence prefixes (plus tree-ordered citations) only after $k$ distinct authorized users request them, preventing colleagues from inferring a specific person's query.
+\end{citemize}
+
+\begin{algorithm}[t]
+\caption{\sys Request Planning \& Execution}
+\label{alg:pipeline}
+\small
+\begin{algorithmic}[1]
+\Require User $u, G(u)$, query $q$, chunks $D_{1..m}$, policy $P$, key $K_{\text{srv}}$
+\State $D_{\text{auth}} \gets \textsc{AuthFilter}(D_{1..m}, u, G(u))$
+\State $D_{\text{ord}} \gets \textsc{OrderDocs}(D_{\text{auth}}, P.\text{order}, \text{tracker})$
+\If{$P.\text{anchor\_k} > 0$}
+  \State $D_{\text{ord}} \gets \textsc{RelevanceAnchor}(D_{\text{ord}}, P.\text{anchor\_k})$
+\EndIf
+\State $\text{toks}, \text{barriers} \gets \textsc{AlignSegments}(q, D_{\text{ord}}, K_{\text{srv}}, P)$
+\State $\text{salt} \gets \text{``aclkv1:''} + \textsc{Join}(\text{sid}@\text{off})$
+\State \textbf{return} $\textsc{vLLMComplete}(\text{toks}, \text{cache\_salt}=\text{salt})$
+\end{algorithmic}
+\end{algorithm}
+
+\subsection{Query Implementation and Execution Plans}
+Each RAG query flows through five clean stages (\texttt{pipeline.py}, \texttt{client.py}): document retrieval, ACL filtering, document ordering/anchoring, segment tokenization (\texttt{qwen2.5} template) + padding + barrier salt encoding, and asynchronous streaming inference on vLLM. Table~\ref{tab:policies} summarizes the eight evaluated query plans spanning zero reuse (B0), standard per-user isolation (B1), coarse two-level separation (B2), our multi-scope variants (B3--B6), and the insecure global upper bound (UB). Optional controls include \texttt{--no-align} (disables padding) and \texttt{--max-shift} (limits rank displacement). All components pass automated unit tests (53 tests on \texttt{main}, 74 with \texttt{v2}) and live plugin checks (\texttt{smoke\_test\_plugin.py}).
+
+\begin{table}[H]
+\centering
+\small
+\resizebox{\columnwidth}{!}{%
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}llll@{}}
+\toprule
+\textbf{Policy} & \textbf{Scope Granularity} & \textbf{Doc Ordering} & \textbf{Secure} \\
+\midrule
+B0 & None (per-request nonce) & Retrieval order & \checkmark \\
+B1 & Per-user salt \cite{vllm2026security} & Retrieval order & \checkmark \\
+B2 & Two-level (public/private) & Retrieval order & \checkmark \\
+B3 & Multi-scope HMAC & Retrieval order & \checkmark \\
+B4 & Multi-scope HMAC & Broad-to-narrow & \checkmark \\
+B5 & Multi-scope HMAC & Canonical reuse & \checkmark \\
+\textbf{B6} & \textbf{Multi-scope HMAC} & \textbf{Canonical + Anchor ($k{=}2$)} & \textbf{\checkmark} \\
+UB & Unrestricted global & Retrieval order & $\times$ \\
+\bottomrule
+\end{tabular}%
+}
+\vspace{-4pt}
+\caption{Evaluated query execution and caching plans.}
+\label{tab:policies}
+\vspace{-6pt}
+\end{table}
+
+% =====================================================================
+\section{Experimental Methodology}
+\label{sec:setup}
+
+\paragraph{Platform and Model.} We ran live serving on ASU's SOL supercomputer (node sg008) on one NVIDIA A100 80\,GB GPU using vLLM v0.29.0 (CUDA 12.1.1, PyTorch sampler, KV utilization 0.9 at 1\,GiB and 0.75 at 2/4\,GiB). We serve \texttt{Qwen/Qwen2.5-7B-Instruct} \cite{qwen2025qwen25} (\texttt{bfloat16}, 6,144 context, 16-token blocks, temp 0), reflecting realistic prefill bottlenecks under controlled 1, 2, and 4\,GiB KV caps (1,170--4,681 blocks).
+
+\vspace{-10pt}
+
+\paragraph{Datasets and Workloads.} Each primary run draws 400 requests from a 200-question HotpotQA \cite{yang2018hotpotqa} pool with 10 BM25-ranked passages \cite{robertson2009bm25} (gold, distractors, and shared passages). Sharing rates of 0--75\% fill non-gold slots from a 64-passage Zipf hot pool, while synthetic ACLs provide exact leakage ground truth. Sweeping 20 users, 4 sharing rates, 2 concurrencies ($c{\in}\{4,16\}$), 3 KV caps, and 8 policies produced \textbf{192 live A100 runs} (76,800 requests). Our simulator adds 1,344 multi-mix/seed/user runs (20--100 users), plus extended \texttt{v2}/\texttt{catalog} suites on non-injected HotpotQA and MuSiQue \cite{trivedi2022musique} (BGE \cite{xiao2023bge}/RRF \cite{cormack2009rrf}, up to 500 users).
+
+\vspace{-10pt}
+
+\paragraph{Metrics.} Efficiency: cached tokens (\%), median/tail TTFT, E2E latency, throughput (req/s), and block evictions. Security: 20-probe timing suites (no-salt, forged, stolen controls). Quality: EM, F1, and neural semantic similarity.
+
+% =====================================================================
+\section{Evaluation Results and Analysis}
+\label{sec:results}
+
+\subsection{Security Verification: Blocking Timing Probes (RQ1)}
+
+\begin{table}[H]
+\centering
+\small
+\resizebox{\columnwidth}{!}{%
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+\textbf{Policy} & \textbf{Victim Cold / Warm} & \textbf{No-Salt Probe} & \textbf{Forged} & \textbf{Stolen (Ctrl)} \\
+\midrule
+UB (Global) & 127.9 / 18.6\,ms & \textbf{20/20} (18.6\,ms) & --- & 20/20 (18.4\,ms) \\
+\textbf{B3} & 136.8 / 18.6\,ms & \textbf{0/20} (137.3\,ms) & \textbf{0/20} & 20/20 (18.5\,ms) \\
+\textbf{B4} & 137.7 / 18.5\,ms & \textbf{0/20} (138.1\,ms) & \textbf{0/20} & 20/20 (18.4\,ms) \\
+\textbf{B5} & 111.9 / 18.4\,ms & \textbf{0/20} (112.7\,ms) & \textbf{0/20} & 20/20 (18.4\,ms) \\
+\bottomrule
+\end{tabular}%
+}
+\vspace{-4pt}
+\caption{Live A100 security timing probe (KV=2\,GiB; identical 0/20 leak results held at 1 and 4\,GiB). Global sharing leaks 100\%; scoped policies B3--B5 force full cold recomputation.}
+\label{tab:probe}
+\vspace{-6pt}
+\end{table}
+
+Table~\ref{tab:probe} tests whether an unprivileged attacker can detect cached victim prefixes via response latency. Under global caching, all 20 attacker probes hit cache and return in $\approx 18.6$\,ms. Under scoped policies B3--B5, missing or forged salts yield strictly \textbf{0/20} hits across 1, 2, and 4\,GiB, forcing cold prefill ($\approx 113$--$138$\,ms). Meanwhile, the stolen-salt control hits 20/20 times. This confirms that authorized reuse works normally while cross-role access is cryptographically blocked (without paying TTFT padding delays). Simulator sweeps likewise recorded \textbf{0} unauthorized hits across all 1,176 secure runs, while the 168 \texttt{UB} runs leaked about 1.06 million block hits. B1, B2 and B6 have not yet been probed live; \texttt{sol\_probe\_extra.sbatch} is provided for this.
+
+\subsection{Performance, Memory Pressure \& Scaling (RQ1, RQ3)}
+
+\begin{table}[H]
+\centering
+\small
+\resizebox{\columnwidth}{!}{%
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{@{}lcccccc@{}}
+\toprule
+& \multicolumn{3}{c}{\textbf{All 24 Conditions (Mean)}} & \multicolumn{3}{c}{\textbf{Peak (4\,GiB, $c{=}16$, 75\%)}} \\
+\cmidrule(lr){2-4}\cmidrule(l){5-7}
+\textbf{Policy} & \textbf{Cached} & \textbf{TTFT p50} & \textbf{Thruput} & \textbf{TTFT p50} & \textbf{Thruput} & \textbf{Evictions} \\
+\midrule
+B0 (None) & 0.0\% & 834.8\,ms & 8.75\,req/s & 1,574\,ms & 8.16\,req/s & 46,742 \\
+B1 (Per-User) & 4.0\% & 776.9\,ms & 9.07\,req/s & 1,455\,ms & 8.58\,req/s & 44,154 \\
+B2 (Public/Priv) & 6.5\% & 761.5\,ms & 9.28\,req/s & 1,346\,ms & 8.82\,req/s & 42,626 \\
+B3 (Scoped) & 8.3\% & 740.3\,ms & 9.47\,req/s & 1,338\,ms & 9.06\,req/s & 41,516 \\
+B4 (ACL Order) & 8.1\% & 735.4\,ms & 9.45\,req/s & 1,340\,ms & 9.00\,req/s & 41,824 \\
+B5 (Reuse) & 31.8\% & 488.6\,ms & 12.51\,req/s & 621\,ms & 15.54\,req/s & 21,473 \\
+\textbf{B6 (+Anchor)} & \textbf{31.6\%} & \textbf{489.0\,ms} & \textbf{12.50\,req/s} & \textbf{621\,ms} & \textbf{15.53\,req/s} & \textbf{21,469} \\
+UB (Unsafe) & 8.3\% & 740.2\,ms & 9.47\,req/s & 1,339\,ms & 9.06\,req/s & 41,516 \\
+\bottomrule
+\end{tabular}%
+}
+\vspace{-4pt}
+\caption{Live A100 performance averaged across all 24 test conditions (192 runs) alongside the peak 4\,GiB, $c{=}16$, 75\% share cell (evictions from simulator). Across the full matrix, B6 boosts mean cache reuse nearly $8\times$, cuts median TTFT by 37\%, and raises throughput $1.38\times$ vs.\ B1 (peaking at 57\% / $1.81\times$).}
+\label{tab:perf}
+\vspace{-6pt}
+\end{table}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.88\textwidth]{figures/bench_kv4_c16.png}
+\vspace{-7pt}
+\caption{Live A100 performance vs.\ document sharing rate (KV=4\,GiB, $c{=}16$). B5/B6 cut latency, double throughput, and maintain high F1.}
+\label{fig:live_kv4}
+\vspace{-4pt}
+\end{figure*}
+
+\begin{figure*}[b]
+\centering
+\includegraphics[width=0.88\textwidth]{figures/sim_cached_mix0.50-0.30-0.20_c16.png}
+\vspace{-7pt}
+\caption{Cache reuse across 1--4\,GiB KV budgets (default mix). B3 matches UB safely; canonical B5/B6 scale reuse.}
+\label{fig:sim_cached}
+\vspace{-4pt}
+\end{figure*}
+
+Table~\ref{tab:perf} and Figures~\ref{fig:live_kv4}--\ref{fig:sim_cached} summarize our performance findings across both the full 24-cell matrix and individual cells (simulator fidelity across all 192 live runs: mean error $0.055$\,pp, $r{=}0.99997$; TTFT linearity $R^2{=}0.998$):
+
+\begin{citemize}
+  \item \textbf{Full-matrix gains vs.\ peak cells:} Averaged across all 24 conditions (1, 2, 4\,GiB $\times$ $c\in\{4,16\}$ $\times$ 0--75\% sharing), B6 increases cached tokens from $4.0\%$ (B1) to $31.6\%$, reduces p50 TTFT by \textbf{37\%} ($776.9 \to 489.0$\,ms), and lifts throughput \textbf{$1.38\times$} ($9.07 \to 12.50$\,req/s, or $1.43\times$ vs.\ B0). Meanwhile, scoping alone (B3) matches insecure global sharing (\texttt{UB}) identically ($8.3\%$ cached, $9.47$\,req/s), doubling B1 reuse at zero leakage.
+  \item \textbf{Scaling across sharing rates and concurrency:} At $c{=}16$ across all KV budgets, B6 throughput gains scale cleanly with sharing rate: at \textbf{0\% sharing}, promotion lag leaves B6 slightly behind B3 ($7.7\%$ vs.\ $10.8\%$ cached; $11.79$ vs.\ $12.17$\,req/s), before climbing to \textbf{$1.35\times$} at 25\% sharing ($861$\,ms vs.\ $1,298$\,ms B1), \textbf{$1.60\times$} at 50\%, and \textbf{$1.80\times$} at 75\% ($1.81\times$ and 57\% TTFT cut at 4\,GiB).
+  \item \textbf{Why B4 failed to beat B3 (negative result):} Broad-to-narrow sorting (B4) trailed B3 in 18 of 24 default-mix simulator settings (and 50 of 72 overall) because per-query relevance sorting within the public tier left almost every request starting differently (163 distinct first docs vs.\ 168 in B3). Prefix caching stops on the first mismatch; canonical ordering (B5/B6, just 16 first docs) is required.
+  \item \textbf{Sensitivity to ACL mix, seeds, and user count:} Even under restrictive group-heavy ACLs, canonical ordering sustains 22.1\% reuse vs.\ 6.0\% for B1. Across 5 seeds, B5/B6 vary slightly because seeds assign ACLs to hot chunks; scaling 20 to 100 users gently lowers reuse ($21\% \to 15\%$) via cache contention.
+\end{citemize}
+
+\subsection{Answer Quality \& Relevance Anchoring (RQ2)}
+
+\begin{table}[H]
+\centering
+\small
+\resizebox{\columnwidth}{!}{%
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}lccccc@{}}
+\toprule
+\textbf{Policy} & \textbf{EM} & \textbf{F1} & \textbf{SemSim} & \textbf{Match@0.8} & \textbf{Match@0.9} \\
+\midrule
+B0 (None) & 0.527 & 0.673 & 0.783 & 0.677 & 0.586 \\
+B1 (Per-User) & 0.526 & 0.672 & 0.783 & 0.677 & 0.586 \\
+B3 (Retrieval) & 0.527 & 0.673 & 0.784 & 0.678 & 0.587 \\
+B4 (ACL Order) & 0.542 & 0.684 & 0.796 & 0.696 & 0.603 \\
+B5 (Reuse) & 0.535 & 0.674 & 0.787 & 0.678 & 0.594 \\
+\textbf{B6 (+Anchor)} & \textbf{0.551} & \textbf{0.694} & \textbf{0.797} & \textbf{0.705} & \textbf{0.609} \\
+UB (Global) & 0.527 & 0.673 & 0.783 & 0.677 & 0.587 \\
+\bottomrule
+\end{tabular}%
+}
+\vspace{-4pt}
+\caption{Answer quality across all 76,800 live A100 requests. Policy~B6 achieves top scores across all token and neural semantic metrics.}
+\label{tab:qa}
+\vspace{-6pt}
+\end{table}
+
+Reordering under B5 moves gold passages into the weak middle of the prompt, and raises weak-middle placement from 40\% to 64\%. By pinning the top-2 retrieved docs right next to the question, Policy~B6 restores strong attention placement and preserves prefix cache reuse. Across all 76,800 live LLM answers (Table~\ref{tab:qa}), B6 achieves the highest Exact Match (0.551), F1 (0.694), and neural semantic match (0.705 at 0.8 cutoff, rescuing 15.4\% of valid paraphrases). Paired 95\% bootstrap confidence intervals against B3 cross zero ($[-0.0083, +0.0606]$ EM), meaning we observe \textbf{no statistically significant QA degradation} from reordering.
+
+\subsection{Insider Leaks, Position-Independent Reuse, \& Eviction}
+Our extended \texttt{v2} and \texttt{catalog} simulator studies clarify three practical boundaries:
+\begin{citemize}
+  \item \textbf{Insider channel \& $k$-anonymous mitigation:} Co-authorized colleagues in the same group scope can still probe cached hits (91.5\% singling-out). Keeping query tails private and applying the known $k$-anonymous promotion defense ($k{=}3$ users \cite{sweeney2002kanon,wu2025promptpeek}) on tree-ordered citations drops singling-out to \textbf{0.0\%} while keeping 84--87\% of ungated reuse ($18\times$ over B1 at 500 users).
+  \item \textbf{Comparison vs.\ RAGCache \& PIC:} B5/B6 extend RAGCache popularity ordering \cite{jin2024ragcache} with ACL barriers and anchoring. Against PIC engines (CacheBlend, EPIC, Block-Attention \cite{yao2025cacheblend,hu2025epic,sun2024blockattention}) that fuse blocks without reordering, our \texttt{v2} simulator ($r{=}0.15$) yields slightly higher reuse on HotpotQA (7.47\% vs.\ 6.18\%) and doubles it on MuSiQue (8.12\% vs.\ 4.00\%), but requires kernel edits, leaks 25 honest-traffic hits on MuSiQue unless own-ACL scoped, and exposes non-prefix \emph{SpliceLeak} channels \cite{sun2026spliceleak}.
+  \item \textbf{Realism \& low-memory eviction:} Non-injected retrieval overlaps $6.6\times$ less than hot-pool workloads; under 0.5--4\,GiB caps, ARC frequency-aware eviction beats LRU by $+1.66$\,pp reuse, while static catalog pinning failed efficiency checks.
+\end{citemize}
+
+% =====================================================================
+\section{Key Insights, Conclusions, and Future Work}
+\label{sec:insights}
+
+\paragraph{Key Research Insights.}
+\begin{citemize}
+  \item \textbf{Multi-scope isolation is free across roles, but needs $k$-gating for insiders:} B3 matches global reuse and blocks 20/20 cross-role probes without TTFT padding, while applying $k$-anonymous promotion closes the colleague channel (91.5\% $\to$ 0.0\%).
+  \item \textbf{Broad-to-narrow sorting alone fails:} B4 trailed B3 in 18/24 default-mix simulator runs because relevance sorting within tiers kept prefixes misaligned; canonical alignment scales throughput $1.35\times$--$1.80\times$ above 25\% sharing (after minor 0\%-share promotion lag).
+  \item \textbf{Prefix caching vs.\ quality and PIC trade-offs:} B6 delivers $1.38\times$ mean throughput across 24 conditions without statistically significant EM/F1 loss on unmodified vLLM, whereas PIC avoids reordering only via kernel patches and non-prefix risk.
+\end{citemize}
+
+\paragraph{Conclusions and Future Work:} \sys delivers cryptographic multi-role isolation and high prefix reuse on stock vLLM, and cuts median TTFT 37\% across all 24 conditions and raising throughput $1.38\times$ (peaking at 57\% / $1.81\times$) without statistically significant QA degradation. Future work covers live \texttt{v2} (\texttt{Qwen3-8B}, \texttt{Llama-3.1-8B}) runs, executing \texttt{sol\_probe\_extra.sbatch}, and integrating ARC eviction into vLLM.
+
+% =====================================================================
+\section*{Individual Contributions}
+\label{sec:contributions}
+
+\noindent\resizebox{\columnwidth}{!}{%
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{@{} >{\raggedright\arraybackslash}p{2.35cm} p{6.35cm} @{}}
+\toprule
+\textbf{Member} & \textbf{Concrete Contributions Completed} \\
+\midrule
+\textbf{Vedang V.\newline Avaghade} & Deployed pipeline on ASU SOL A100; fixed CUDA~12.1/FlashInfer sampler, ABI, IPv6/proxy, and VRAM leaks; built checkpoints; ran 192 GPU runs and 1/2/4\,GiB probes. \\
+\textbf{Sri Harshith\newline Goli} & Designed HMAC architecture, \texttt{aclkv\_scoped\_hash} plugin, block-aligned builder, simulator, Policy~B6, unit tests, and \texttt{v2}/\texttt{catalog} suites. \\
+\textbf{Surya Chaitanya\newline Buse} & Built neural semantic QA evaluator with bootstrap CIs (\texttt{semantic\_eval.py}); ran 1,344 multi-seed and 20--100 user sweeps; automated B1/B2/B6 probes (\texttt{sol\_probe\_extra.sbatch}). \\
+\textbf{Rimpa Nandi} & Analyzed 0.8/0.9 semantic cutoffs and paraphrase rescues; diagnosed B4 vs.\ B3 behavior, cross-seed variance, and user scaling; synthesized project documentation. \\
+\bottomrule
+\end{tabular}%
+}
+\vspace{-10pt}
+
+% \clearpage
+\bibliography{references}
+
+\end{document}
